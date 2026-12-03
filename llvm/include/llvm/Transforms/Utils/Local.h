@@ -299,7 +299,8 @@ LLVM_ABI bool replaceDbgDeclare(Value *Address, Value *NewAddress,
 /// negative. New dbg.value records are inserted at the locations of
 /// the instructions they replace.
 LLVM_ABI void replaceDbgValueForAlloca(AllocaInst *AI, Value *NewAllocaAddress,
-                                       DIBuilder &Builder, int Offset = 0);
+                                       DIBuilder &Builder,
+                                       uint8_t DIExprFlags = 0, int Offset = 0);
 
 /// Salvage debug records that use \p I before the instruction is deleted.
 /// Rewrite those uses in terms of its operands where we can, and encode the

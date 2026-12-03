@@ -2032,7 +2032,8 @@ static void updateOneDbgValueForAlloca(const DebugLoc &Loc,
                                        DILocalVariable *DIVar,
                                        DIExpression *DIExpr, Value *NewAddress,
                                        DbgVariableRecord *DVR,
-                                       DIBuilder &Builder, int Offset) {
+                                       DIBuilder &Builder, uint8_t DIExprFlags,
+                                       int Offset) {
   assert(DIVar && "Missing variable");
 
   // This is an alloca-based dbg.value/DbgVariableRecord. The first thing it
@@ -2044,14 +2045,15 @@ static void updateOneDbgValueForAlloca(const DebugLoc &Loc,
 
   // Insert the offset before the first deref.
   if (Offset)
-    DIExpr = DIExpression::prepend(DIExpr, 0, Offset);
+    DIExpr = DIExpression::prepend(DIExpr, DIExprFlags, Offset);
 
   DVR->setExpression(DIExpr);
   DVR->replaceVariableLocationOp(0u, NewAddress);
 }
 
 void llvm::replaceDbgValueForAlloca(AllocaInst *AI, Value *NewAllocaAddress,
-                                    DIBuilder &Builder, int Offset) {
+                                    DIBuilder &Builder, uint8_t DIExprFlags,
+                                    int Offset) {
   SmallVector<DbgVariableRecord *, 1> DPUsers;
   findDbgValues(AI, DPUsers);
 
@@ -2059,7 +2061,7 @@ void llvm::replaceDbgValueForAlloca(AllocaInst *AI, Value *NewAllocaAddress,
   for (DbgVariableRecord *DVR : DPUsers)
     updateOneDbgValueForAlloca(DVR->getDebugLoc(), DVR->getVariable(),
                                DVR->getExpression(), NewAllocaAddress, DVR,
-                               Builder, Offset);
+                               Builder, DIExprFlags, Offset);
 }
 
 void llvm::salvageDebugInfo(Instruction &I) {

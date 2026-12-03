@@ -102,6 +102,7 @@ class SafeStack {
   const DataLayout &DL;
   DomTreeUpdater *DTU;
   ScalarEvolution &SE;
+  const TargetMachine *TM;
 
   Type *StackPtrTy;
   Type *AddrTy;
@@ -179,9 +180,10 @@ class SafeStack {
 public:
   SafeStack(Function &F, const TargetLoweringBase &TL,
             const LibcallLoweringInfo &Libcalls, const DataLayout &DL,
-            DomTreeUpdater *DTU, ScalarEvolution &SE)
+            DomTreeUpdater *DTU, ScalarEvolution &SE, const TargetMachine *TM)
       : Opts(getCodeGenOptions(F)), F(F), TL(TL), Libcalls(Libcalls), DL(DL),
-        DTU(DTU), SE(SE), StackPtrTy(DL.getAllocaPtrType(F.getContext())),
+        DTU(DTU), SE(SE), TM(TM),
+        StackPtrTy(DL.getAllocaPtrType(F.getContext())),
         AddrTy(DL.getAddressType(StackPtrTy)) {}
 
   // Run the transformation on the associated function.
@@ -490,6 +492,8 @@ Value *SafeStack::moveStaticAllocasToUnsafeStack(
     IRBuilder<> &IRB, Function &F, ArrayRef<AllocaInst *> StaticAllocas,
     ArrayRef<Argument *> ByValArguments, Instruction *BasePointer,
     AllocaInst *StackGuardSlot) {
+  bool OptimisedOutput = TM->getOptLevel() != CodeGenOptLevel::None;
+
   if (StaticAllocas.empty() && ByValArguments.empty())
     return BasePointer;
 
@@ -552,11 +556,24 @@ Value *SafeStack::moveStaticAllocasToUnsafeStack(
   }
 
   IRB.SetInsertPoint(BasePointer->getNextNode());
+  AllocaInst *BasePointerStackSlot = nullptr;
+  Instruction *ReloadPoint = BasePointer;
+  if (!OptimisedOutput) {
+    BasePointerStackSlot = IRB.CreateAlloca(StackPtrTy, nullptr);
+    ReloadPoint = IRB.CreateStore(BasePointer, BasePointerStackSlot);
+  }
+
+  auto GetBasePointer = [&](IRBuilder<> &LocalIRB) -> Instruction * {
+    if (OptimisedOutput)
+      return BasePointer;
+    else
+      return LocalIRB.CreateLoad(StackPtrTy, BasePointerStackSlot);
+  };
 
   if (StackGuardSlot) {
     unsigned Offset = SSL.getObjectOffset(StackGuardSlot);
-    Value *Off =
-        IRB.CreatePtrAddWithSignedOffset(BasePointer, -(int64_t)Offset);
+    Value *BasePtr = GetBasePointer(IRB);
+    Value *Off = IRB.CreatePtrAddWithSignedOffset(BasePtr, -(int64_t)Offset);
     Value *NewAI =
         IRB.CreateBitCast(Off, StackGuardSlot->getType(), "StackGuardSlot");
 
@@ -574,14 +591,20 @@ Value *SafeStack::moveStaticAllocasToUnsafeStack(
     if (Size == 0)
       Size = 1; // Don't create zero-sized stack objects.
 
-    Value *Off =
-        IRB.CreatePtrAddWithSignedOffset(BasePointer, -(int64_t)Offset);
+    Value *BasePtr = GetBasePointer(IRB);
+    Value *Off = IRB.CreatePtrAddWithSignedOffset(BasePtr, -(int64_t)Offset);
     Value *NewArg = IRB.CreateBitCast(Off, Arg->getType(),
                                       Arg->getName() + ".unsafe-byval");
 
-    // Replace alloc with the new location.
-    replaceDbgDeclare(Arg, BasePointer, DIB, DIExpression::ApplyOffset,
-                      -Offset);
+    // Replace alloc with the new location. Point at the base pointer in
+    // optimised code, but use a stack location at O0.
+    if (OptimisedOutput)
+      replaceDbgDeclare(Arg, BasePointer, DIB, DIExpression::ApplyOffset,
+                        -Offset);
+    else
+      replaceDbgDeclare(Arg, BasePointerStackSlot, DIB,
+                        DIExpression::DerefBefore | DIExpression::ApplyOffset,
+                        -Offset);
     Arg->replaceAllUsesWith(NewArg);
     IRB.SetInsertPoint(cast<Instruction>(NewArg)->getNextNode());
     IRB.CreateMemCpy(Off, Align, Arg, Arg->getParamAlign(), Size);
@@ -592,8 +615,17 @@ Value *SafeStack::moveStaticAllocasToUnsafeStack(
     IRB.SetInsertPoint(AI);
     unsigned Offset = SSL.getObjectOffset(AI);
 
-    replaceDbgDeclare(AI, BasePointer, DIB, DIExpression::ApplyOffset, -Offset);
-    replaceDbgValueForAlloca(AI, BasePointer, DIB, -Offset);
+    if (OptimisedOutput) {
+      replaceDbgDeclare(AI, BasePointer, DIB, DIExpression::ApplyOffset,
+                        -Offset);
+      replaceDbgValueForAlloca(AI, BasePointer, DIB, 0, -Offset);
+    } else {
+      replaceDbgDeclare(AI, BasePointerStackSlot, DIB,
+                        DIExpression::DerefBefore | DIExpression::ApplyOffset,
+                        -Offset);
+      replaceDbgValueForAlloca(AI, BasePointerStackSlot, DIB,
+                               DIExpression::DerefBefore, -Offset);
+    }
 
     // Replace uses of the alloca with the new location.
     // Insert address calculation close to each use to work around PR27844.
@@ -616,8 +648,9 @@ Value *SafeStack::moveStaticAllocasToUnsafeStack(
         InsertBefore = User;
 
       IRBuilder<> IRBUser(InsertBefore);
+      Value *BasePtr = GetBasePointer(IRBUser);
       Value *Off =
-          IRBUser.CreatePtrAddWithSignedOffset(BasePointer, -(int64_t)Offset);
+          IRBUser.CreatePtrAddWithSignedOffset(BasePtr, -(int64_t)Offset);
       Value *Replacement =
           IRBUser.CreateAddrSpaceCast(Off, AI->getType(), Name);
 
@@ -640,10 +673,11 @@ Value *SafeStack::moveStaticAllocasToUnsafeStack(
   F.addFnAttr("unsafe-stack-size", utostr(FrameSize));
 
   // Update shadow stack pointer in the function epilogue.
-  IRB.SetInsertPoint(BasePointer->getNextNode());
+  IRB.SetInsertPoint(ReloadPoint->getNextNode());
 
+  Value *BasePtr = GetBasePointer(IRB);
   Value *StaticTop = IRB.CreatePtrAddWithSignedOffset(
-      BasePointer, -(int64_t)FrameSize, "unsafe_stack_static_top");
+      BasePtr, -(int64_t)FrameSize, "unsafe_stack_static_top");
   IRB.CreateStore(StaticTop, UnsafeStackPtr);
   return StaticTop;
 }
@@ -916,7 +950,7 @@ public:
     ScalarEvolution SE(F, TLI, ACT, *DT, LI);
 
     return SafeStack(F, *TL, Libcalls, *DL,
-                     ShouldPreserveDominatorTree ? &DTU : nullptr, SE)
+                     ShouldPreserveDominatorTree ? &DTU : nullptr, SE, TM)
         .run();
   }
 };
@@ -963,7 +997,7 @@ PreservedAnalyses SafeStackPass::run(Function &F,
 
   DomTreeUpdater DTU(DT, DomTreeUpdater::UpdateStrategy::Lazy);
 
-  bool Changed = SafeStack(F, *TL, Libcalls, DL, &DTU, SE).run();
+  bool Changed = SafeStack(F, *TL, Libcalls, DL, &DTU, SE, TM).run();
 
   if (!Changed)
     return PreservedAnalyses::all();
